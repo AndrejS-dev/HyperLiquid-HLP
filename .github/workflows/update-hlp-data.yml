@@ -42,7 +42,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add hlp/data/hlp_raw.csv \
-                  hlp/data/hlp_index.csv \
                   hlp/data/hlp_daily_index.csv \
                   hlp/data/hlp_weekly_index.csv \
                   hlp/data/hlp_index_native.csv \

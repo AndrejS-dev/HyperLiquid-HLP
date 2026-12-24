@@ -22,12 +22,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 VAULT_ADDRESS = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 API_URL = "https://api.hyperliquid.xyz/info"
@@ -35,16 +40,53 @@ LLAMA_PROTOCOL_URL = "https://api.llama.fi/protocol/hyperliquid-hlp"
 DATA_DIR = Path(__file__).resolve().parent / "data"
 RAW_CSV = DATA_DIR / "hlp_raw.csv"
 INDEX_NATIVE_CSV = DATA_DIR / "hlp_index_native.csv"
-INDEX_CSV = DATA_DIR / "hlp_index.csv"  # dense daily (main research series)
 DAILY_INDEX_CSV = DATA_DIR / "hlp_daily_index.csv"
+INDEX_CSV = DAILY_INDEX_CSV  # canonical dense daily research series
 WEEKLY_INDEX_CSV = DATA_DIR / "hlp_weekly_index.csv"
 LLAMA_TVL_CSV = DATA_DIR / "hlp_llama_tvl.csv"
 
 WINDOW_PRIORITY = {"allTime": 1, "month": 2, "week": 3, "day": 4, "local": 0}
 
 
-def fetch_vault_details(vault_address: str = VAULT_ADDRESS) -> dict[str, Any]:
-    resp = requests.post(
+def _http_session() -> requests.Session:
+    retry = Retry(
+        total=4,
+        connect=4,
+        read=4,
+        status=4,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "POST"}),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            df.to_csv(handle, index=False)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def fetch_vault_details(
+    vault_address: str = VAULT_ADDRESS,
+    session: requests.Session | None = None,
+) -> dict[str, Any]:
+    client = session or _http_session()
+    resp = client.post(
         API_URL,
         json={"type": "vaultDetails", "vaultAddress": vault_address},
         headers={"Content-Type": "application/json"},
@@ -57,8 +99,9 @@ def fetch_vault_details(vault_address: str = VAULT_ADDRESS) -> dict[str, Any]:
     return data
 
 
-def fetch_defillama_tvl() -> pd.DataFrame:
-    resp = requests.get(LLAMA_PROTOCOL_URL, timeout=60)
+def fetch_defillama_tvl(session: requests.Session | None = None) -> pd.DataFrame:
+    client = session or _http_session()
+    resp = client.get(LLAMA_PROTOCOL_URL, timeout=60)
     resp.raise_for_status()
     payload = resp.json()
     rows = payload.get("tvl") or []
@@ -74,6 +117,18 @@ def fetch_defillama_tvl() -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return df[["date_utc", "tvl"]]
+
+
+def _load_cached_llama_tvl(path: Path = LLAMA_TVL_CSV) -> pd.DataFrame | None:
+    if not path.exists():
+        return None
+    df = pd.read_csv(path)
+    if df.empty or "date_utc" not in df.columns or "tvl" not in df.columns:
+        return None
+    df["date_utc"] = pd.to_datetime(df["date_utc"], utc=True).dt.floor("D")
+    df["tvl"] = pd.to_numeric(df["tvl"], errors="coerce")
+    df = df.dropna(subset=["tvl"]).sort_values("date_utc").drop_duplicates("date_utc", keep="last")
+    return df[["date_utc", "tvl"]].reset_index(drop=True)
 
 
 def _history_frame(series: dict[str, Any], source: str) -> pd.DataFrame:
@@ -301,12 +356,30 @@ def densify_calendar_series(
 
 def update(vault_address: str = VAULT_ADDRESS) -> dict[str, Any]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    details = fetch_vault_details(vault_address)
+    session = _http_session()
+    details = fetch_vault_details(vault_address, session=session)
     new_raw = build_merged_raw(details["portfolio"])
     raw = merge_with_existing(new_raw, RAW_CSV)
 
-    llama = fetch_defillama_tvl()
-    llama.to_csv(LLAMA_TVL_CSV, index=False)
+    llama_fallback = False
+    try:
+        llama = fetch_defillama_tvl(session=session)
+        _atomic_write_csv(llama, LLAMA_TVL_CSV)
+    except Exception as exc:
+        cached = _load_cached_llama_tvl(LLAMA_TVL_CSV)
+        if cached is None:
+            print(
+                f"Warning: DefiLlama TVL fetch failed ({exc}); proceeding with HL interpolated TVL.",
+                file=sys.stderr,
+            )
+            llama = None
+        else:
+            print(
+                f"Warning: DefiLlama TVL fetch failed ({exc}); falling back to cached {LLAMA_TVL_CSV.name}.",
+                file=sys.stderr,
+            )
+            llama = cached
+        llama_fallback = True
 
     native_index = build_normalized_index(raw)
     daily_dense = densify_calendar_series(raw, llama, freq="D")
@@ -340,28 +413,13 @@ def update(vault_address: str = VAULT_ADDRESS) -> dict[str, Any]:
     weekly_dense["daily_return"] = weekly_dense["period_return"]
     weekly_dense["source"] = "dense_w_from_daily"
 
-    # Main research index = dense daily.
-    main_index = daily_dense[
-        [
-            "timestamp_ms",
-            "datetime_utc",
-            "account_value",
-            "cumulative_pnl",
-            "delta_pnl",
-            "period_return",
-            "index",
-            "source",
-        ]
-    ].copy()
-
     raw_out = raw[
         ["timestamp_ms", "datetime_utc", "account_value", "cumulative_pnl", "source"]
     ].copy()
-    raw_out.to_csv(RAW_CSV, index=False)
-    native_index.to_csv(INDEX_NATIVE_CSV, index=False)
-    main_index.to_csv(INDEX_CSV, index=False)
-    daily_dense.to_csv(DAILY_INDEX_CSV, index=False)
-    weekly_dense.to_csv(WEEKLY_INDEX_CSV, index=False)
+    _atomic_write_csv(raw_out, RAW_CSV)
+    _atomic_write_csv(native_index, INDEX_NATIVE_CSV)
+    _atomic_write_csv(daily_dense, DAILY_INDEX_CSV)
+    _atomic_write_csv(weekly_dense, WEEKLY_INDEX_CSV)
 
     return {
         "name": details.get("name"),
@@ -371,20 +429,20 @@ def update(vault_address: str = VAULT_ADDRESS) -> dict[str, Any]:
         "native_index_points": len(native_index),
         "daily_dense_points": len(daily_dense),
         "weekly_dense_points": len(weekly_dense),
-        "llama_tvl_points": len(llama),
-        "index_start": float(main_index["index"].iloc[0]),
-        "index_end": float(main_index["index"].iloc[-1]),
+        "llama_tvl_points": len(llama) if llama is not None else 0,
+        "llama_tvl_fallback": llama_fallback,
+        "index_start": float(daily_dense["index"].iloc[0]),
+        "index_end": float(daily_dense["index"].iloc[-1]),
         "weekly_index_end": float(weekly_dense["index"].iloc[-1]),
-        "first_utc": str(main_index["datetime_utc"].iloc[0]),
-        "last_utc": str(main_index["datetime_utc"].iloc[-1]),
-        "tvl_last": float(main_index["account_value"].iloc[-1]),
+        "first_utc": str(daily_dense["datetime_utc"].iloc[0]),
+        "last_utc": str(daily_dense["datetime_utc"].iloc[-1]),
+        "tvl_last": float(daily_dense["account_value"].iloc[-1]),
         "methodology": (
             "HL PnL anchors + time interpolation; DefiLlama daily TVL denominator "
             "from 2024-12-01 when available, else interpolated HL account value"
         ),
         "paths": {
             "raw": str(RAW_CSV),
-            "index_daily_main": str(INDEX_CSV),
             "index_native": str(INDEX_NATIVE_CSV),
             "daily_index": str(DAILY_INDEX_CSV),
             "weekly_index": str(WEEKLY_INDEX_CSV),
