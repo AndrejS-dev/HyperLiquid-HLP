@@ -56,7 +56,36 @@ def allow_live_fetch() -> bool:
     return not is_hosted_streamlit()
 
 
-def data_as_of_label() -> str:
+def data_as_of_label(
+    native: pd.DataFrame | None = None,
+    daily: pd.DataFrame | None = None,
+) -> str:
+    """Return the latest observed data timestamp in UTC (avoids deploy-time file mtime)."""
+    if native is not None and not native.empty and "datetime_utc" in native.columns:
+        ts = pd.to_datetime(native["datetime_utc"], utc=True).max()
+        if pd.notna(ts):
+            return ts.strftime("%Y-%m-%d %H:%M UTC")
+    if daily is not None and not daily.empty and "datetime_utc" in daily.columns:
+        ts = pd.to_datetime(daily["datetime_utc"], utc=True).max()
+        if pd.notna(ts):
+            return ts.strftime("%Y-%m-%d UTC")
+
+    for path, fmt in (
+        (INDEX_NATIVE_CSV, "%Y-%m-%d %H:%M UTC"),
+        (RAW_CSV, "%Y-%m-%d %H:%M UTC"),
+        (DAILY_INDEX_CSV, "%Y-%m-%d UTC"),
+        (INDEX_CSV, "%Y-%m-%d UTC"),
+    ):
+        if not path.exists():
+            continue
+        try:
+            frame = pd.read_csv(path, usecols=["datetime_utc"])
+            ts = pd.to_datetime(frame["datetime_utc"], utc=True).max()
+            if pd.notna(ts):
+                return ts.strftime(fmt)
+        except Exception:
+            continue
+
     paths = [
         p
         for p in (DAILY_INDEX_CSV, INDEX_CSV, WEEKLY_INDEX_CSV, INDEX_NATIVE_CSV, RAW_CSV)
@@ -203,11 +232,27 @@ def rolling_stats(daily: pd.DataFrame, windows: tuple[int, ...] = (7, 30, 90, 36
         if len(tail) < 2:
             continue
 
-        prev_av = tail["account_value"].shift(1)
-        delta_pnl = tail["cumulative_pnl"] - tail["cumulative_pnl"].shift(1)
-        rets = delta_pnl / prev_av
+        ret_col = (
+            "daily_return"
+            if "daily_return" in tail.columns
+            else ("period_return" if "period_return" in tail.columns else None)
+        )
+        if ret_col is not None:
+            rets = (
+                pd.to_numeric(tail[ret_col], errors="coerce")
+                .replace([np.inf, -np.inf], np.nan)
+                .fillna(0.0)
+                .copy()
+            )
+        else:
+            prev_av = tail["account_value"].shift(1)
+            delta_pnl = tail["cumulative_pnl"] - tail["cumulative_pnl"].shift(1)
+            rets = (
+                (delta_pnl / prev_av)
+                .mask(prev_av.notna() & (prev_av <= 0), 0.0)
+                .fillna(0.0)
+            )
         rets.iloc[0] = 0.0
-        rets = rets.mask(prev_av.notna() & (prev_av <= 0), 0.0).fillna(0.0)
         idx = (1.0 + rets).cumprod()
         idx.iloc[0] = 1.0
         window_df = tail.copy()
@@ -445,12 +490,26 @@ def seasonality_stats(
 
     rows: list[dict] = []
     for bucket, group in work.groupby("_bucket", sort=True):
-        g = group.reset_index(drop=True)
-        if len(g) < 2:
+        if len(group) < 2:
             continue
-        rets = g[return_col].astype(float).copy()
+        first_pos = int(group.index[0])
+        if first_pos > 0:
+            # Prepend the immediately preceding closing row as the 1.0 anchor so
+            # the first period of this calendar bucket is included in returns.
+            g = pd.concat([work.iloc[[first_pos - 1]], group], ignore_index=True)
+            n_bucket_obs = int(len(group))
+        else:
+            g = group.reset_index(drop=True)
+            n_bucket_obs = int(len(group))
+
+        rets = (
+            pd.to_numeric(g[return_col], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+            .copy()
+        )
         rets.iloc[0] = 0.0
-        idx = (1.0 + rets.fillna(0.0)).cumprod()
+        idx = (1.0 + rets).cumprod()
         idx.iloc[0] = 1.0
         window = g.copy()
         window[return_col] = rets
@@ -462,7 +521,7 @@ def seasonality_stats(
             {
                 "grain": label,
                 "window": str(bucket),
-                "n_obs": s["n_obs"],
+                "n_obs": n_bucket_obs,
                 "total_return": s["total_return"],
                 "cagr": s["cagr"],
                 "sharpe": s["sharpe"],
@@ -908,7 +967,7 @@ def run_dashboard() -> None:
         )
         with st.sidebar:
             if live_fetch_ok:
-                refresh_boot = st.button("Fetch latest from Hyperliquid", use_container_width=True)
+                refresh_boot = st.button("Fetch latest from Hyperliquid", width="stretch")
             else:
                 refresh_boot = False
                 st.caption("Live fetch disabled on hosted runtime. Data is refreshed via GitHub Actions.")
@@ -1004,9 +1063,10 @@ def run_dashboard() -> None:
         )
         st.caption("Drawdown stays linear (can be ≤ 0).")
         st.divider()
-        st.caption(f"Data as of **{data_as_of_label()}**")
+        as_of = data_as_of_label(native=native, daily=daily)
+        st.caption(f"Data as of **{as_of}**")
         if live_fetch_ok:
-            refresh = st.button("Fetch latest from Hyperliquid", use_container_width=True)
+            refresh = st.button("Fetch latest from Hyperliquid", width="stretch")
             st.caption("Runs update_index.py against the public info API and rewrites local CSVs.")
         else:
             refresh = False
@@ -1170,7 +1230,7 @@ def run_dashboard() -> None:
             compare_df=compare_df,
             compare_name="Uncapped",
         ),
-        use_container_width=True,
+        width="stretch",
         theme=None,
     )
 
@@ -1200,7 +1260,7 @@ def run_dashboard() -> None:
                 },
             ]
         )
-        st.dataframe(cmp, use_container_width=True, hide_index=True)
+        st.dataframe(cmp, width="stretch", hide_index=True)
         st.caption(
             f"Cap level = {_pct(cap_meta['cap_return'])} "
             f"({cap_meta['n_capped']} of {cap_meta['n_returns']} periods replaced)."
@@ -1217,7 +1277,7 @@ def run_dashboard() -> None:
                     + (f" · top {cap_meta['top_pct']:g}% capped" if cap_meta.get("enabled") else "")
                 ),
             ),
-            use_container_width=True,
+            width="stretch",
             theme=None,
         )
     with right:
@@ -1315,7 +1375,7 @@ def run_dashboard() -> None:
                         "source": "Source",
                     }
                 )
-                st.dataframe(show_cap, use_container_width=True, hide_index=True)
+                st.dataframe(show_cap, width="stretch", hide_index=True)
 
     st.subheader("Seasonality")
     st.caption(
@@ -1393,7 +1453,7 @@ def run_dashboard() -> None:
                     ),
                 )
             )
-            st.plotly_chart(fig_season, use_container_width=True, theme=None)
+            st.plotly_chart(fig_season, width="stretch", theme=None)
 
         def _fmt_season(frame: pd.DataFrame) -> pd.DataFrame:
             show = frame[
@@ -1428,14 +1488,14 @@ def run_dashboard() -> None:
             )
 
         st.markdown("**Window averages**")
-        st.dataframe(_fmt_season(summary), use_container_width=True, hide_index=True)
+        st.dataframe(_fmt_season(summary), width="stretch", hide_index=True)
         with st.expander(f"All {season_grain.lower()} windows"):
-            st.dataframe(_fmt_season(detail), use_container_width=True, hide_index=True)
+            st.dataframe(_fmt_season(detail), width="stretch", hide_index=True)
 
     st.subheader("Rolling windows (daily dense)")
     roll = rolling_stats(daily_for_roll) if len(daily_for_roll) >= 2 else pd.DataFrame()
     if not roll.empty:
-        st.plotly_chart(plot_rolling_comparison(roll), use_container_width=True, theme=None)
+        st.plotly_chart(plot_rolling_comparison(roll), width="stretch", theme=None)
         display = roll[
             [
                 "window_days",
@@ -1464,7 +1524,7 @@ def run_dashboard() -> None:
                 "n_obs": "Obs",
             }
         )
-        st.dataframe(display, use_container_width=True, hide_index=True)
+        st.dataframe(display, width="stretch", hide_index=True)
     else:
         st.info("Not enough daily history for rolling windows yet.")
 
@@ -1476,10 +1536,10 @@ def run_dashboard() -> None:
         show["delta_pnl"] = show["delta_pnl"].map(lambda x: f"{x:,.2f}")
         show[return_col] = show[return_col].map(lambda x: _pct(float(x), 4))
         show["index"] = show["index"].map(lambda x: f"{x:.6f}")
-        st.dataframe(show, use_container_width=True, hide_index=True)
+        st.dataframe(show, width="stretch", hide_index=True)
 
     st.caption(
-        f"Data as of {data_as_of_label()} · `{DATA_DIR.name}/` · vault `{VAULT_ADDRESS}` · "
+        f"Data as of {as_of} · `{DATA_DIR.name}/` · vault `{VAULT_ADDRESS}` · "
         "index is flow-aware (ΔPnL / prior TVL). "
         + (
             "Hosted: CSV refresh via GitHub Actions."

@@ -33,7 +33,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Fetch and rebuild HLP index CSVs
-        run: python hlp/update_index.py
+        run: |
+          python hlp/update_index.py
+          python hlp/analyze_returns.py
 
       - name: Commit and push if changed
         run: |
@@ -44,7 +46,8 @@ jobs:
                   hlp/data/hlp_daily_index.csv \
                   hlp/data/hlp_weekly_index.csv \
                   hlp/data/hlp_index_native.csv \
-                  hlp/data/hlp_llama_tvl.csv
+                  hlp/data/hlp_llama_tvl.csv \
+                  hlp/data/hlp_stats.csv
           if git diff --staged --quiet; then
             echo "No CSV changes."
           else
